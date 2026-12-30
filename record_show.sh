@@ -4,7 +4,7 @@ set -euo pipefail
 # Config-driven live stream / archive radio show recorder & ID3 tagger.
 # Usage: record_show.sh [/path/to/show.conf] [OPTIONS] [YYYY-MM-DD]
 
-VERSION="1.4.0"
+VERSION="1.5.0"
 
 usage() {
     cat <<'EOF'
@@ -12,7 +12,7 @@ Usage: record_show.sh [CONFIG_FILE] [OPTIONS] [YYYY-MM-DD]
 
 Config-driven radio broadcast archiver with on-demand archive fetching,
 Icecast reconnect segment concatenation resilience, ID3v2.3 tagging,
-and optional Spinitron track splitting + CUE/metadata export.
+and optional Spinitron track splitting + CUE/M3U8/metadata export.
 
 Options:
   -h, --help                Show this help message and exit
@@ -25,6 +25,7 @@ Options:
       --max-reconnects N    Max live stream reconnect attempts (default: 20)
       --reconnect-delay N   Seconds to wait between reconnect attempts (default: 3)
       --no-cue              Disable .cue sheet generation when splitting playlists
+      --no-m3u8             Disable UTF-8 .m3u8 playlist generation when splitting playlists
 EOF
 }
 
@@ -36,6 +37,7 @@ JSON_OUTPUT=0
 CLI_MAX_RECONNECTS=""
 CLI_RECONNECT_DELAY=""
 NO_CUE=0
+NO_M3U8=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -81,6 +83,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --no-cue)
             NO_CUE=1
+            shift
+            ;;
+        --no-m3u8)
+            NO_M3U8=1
             shift
             ;;
         --)
@@ -200,13 +206,13 @@ if (( DRY_RUN == 1 )); then
             "$VERSION" "$RESOLVED_MODE" "$AIR_DATE" "$SHOW_NAME" "$DJ_NAME" "$STATION_NAME" \
             "$GENRE" "$STREAM_URL" "$FEED_URL" "$ARCHIVE_PAGE_URL" "$RECORD_SECONDS" \
             "$BITRATE" "$MAX_RECONNECTS" "$RECONNECT_DELAY" "$OUTPUT_FILE" \
-            "${SPLIT_PLAYLIST:-0}" "${SPINITRON_SHOW_ID:-}" "$NO_CUE" <<'PY'
+            "${SPLIT_PLAYLIST:-0}" "${SPINITRON_SHOW_ID:-}" "$NO_CUE" "$NO_M3U8" <<'PY'
 import json, sys
 (
     version, mode, air_date, show_name, dj_name, station,
     genre, stream_url, feed_url, archive_page_url, record_seconds,
     bitrate, max_reconnects, reconnect_delay, output_file,
-    split_playlist, spinitron_show_id, no_cue
+    split_playlist, spinitron_show_id, no_cue, no_m3u8
 ) = sys.argv[1:]
 print(json.dumps({
     "version": version,
@@ -228,6 +234,7 @@ print(json.dumps({
     "split_playlist": split_playlist == "1",
     "spinitron_show_id": spinitron_show_id,
     "export_cue": no_cue != "1",
+    "export_m3u8": no_m3u8 != "1",
 }, indent=2))
 PY
     else
@@ -237,7 +244,7 @@ PY
         echo "  Show:           ${SHOW_NAME} (${STATION_NAME} / ${DJ_NAME})"
         echo "  Record Seconds: ${RECORD_SECONDS}s (max reconnects=${MAX_RECONNECTS}, delay=${RECONNECT_DELAY}s)"
         echo "  Output File:    ${OUTPUT_FILE}"
-        echo "  Split Playlist: ${SPLIT_PLAYLIST:-0} (cue export=$([[ $NO_CUE -eq 1 ]] && echo no || echo yes))"
+        echo "  Split Playlist: ${SPLIT_PLAYLIST:-0} (cue=$([[ $NO_CUE -eq 1 ]] && echo no || echo yes), m3u8=$([[ $NO_M3U8 -eq 1 ]] && echo no || echo yes))"
     fi
     exit 0
 fi
@@ -485,6 +492,7 @@ if [[ "${SPLIT_PLAYLIST:-0}" == "1" && -n "${SPINITRON_SHOW_ID:-}" ]]; then
         [[ -n "${TZ_OFFSET:-}" ]] && EXTRA_ARGS+=(--tz-offset "${TZ_OFFSET}")
         [[ -n "${GENRE:-}" ]] && EXTRA_ARGS+=(--genre "${GENRE}")
         (( NO_CUE == 1 )) && EXTRA_ARGS+=(--no-cue)
+        (( NO_M3U8 == 1 )) && EXTRA_ARGS+=(--no-m3u8)
         python3 "$SPLITTER_PY" \
             --input "${OUTPUT_FILE}" \
             --date "${AIR_DATE}" \

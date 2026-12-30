@@ -218,12 +218,21 @@ class TestCuesheetAndMetadata(unittest.TestCase):
             )
 
             cue_file = out_dir / "Gravity Test - 2026-05-01.cue"
+            m3u8_file = out_dir / "Gravity Test - 2026-05-01.m3u8"
             meta_file = out_dir / "metadata.json"
             self.assertTrue(cue_file.exists())
+            self.assertTrue(m3u8_file.exists())
             self.assertTrue(meta_file.exists())
+
+            m3u8_text = m3u8_file.read_text(encoding="utf-8")
+            self.assertTrue(m3u8_text.startswith("#EXTM3U\n"))
+            self.assertIn("#EXTINF:4,Artist One - Song One", m3u8_text)
+            self.assertIn("01 - Artist One - Song One.mp3", m3u8_text)
+            self.assertIn("02 - Artist Two - Song Two.mp3", m3u8_text)
 
             meta = json.loads(meta_file.read_text(encoding="utf-8"))
             self.assertEqual(meta["track_count"], 2)
+            self.assertEqual(meta["m3u8_file"], m3u8_file.name)
             self.assertEqual(meta["tracks"][1]["label"], "Blue Note")
 
             mp3s = sorted(out_dir.glob("*.mp3"))
@@ -232,6 +241,237 @@ class TestCuesheetAndMetadata(unittest.TestCase):
             self.assertEqual(str(tags["TIT2"]), "Song One")
             self.assertEqual(str(tags["TPE1"]), "Artist One")
             self.assertEqual(str(tags["TRCK"]), "1/2")
+
+            # Verify archive integrity via --verify --json (must pass 100%)
+            ver = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            ver_obj = json.loads(ver.stdout)
+            self.assertTrue(ver_obj["ok"], msg=f"verify failed unexpectedly: {ver_obj}")
+            self.assertEqual(ver_obj["track_count"], 2)
+            self.assertGreater(ver_obj["probed_total_duration_seconds"], 7.0)
+            check_map = {c["name"]: c["status"] for c in ver_obj["checks"]}
+            for cname in ("metadata", "track_sequence", "audio_frames", "cue_parity", "m3u8_parity", "duration_consistency"):
+                self.assertEqual(check_map[cname], "PASS")
+
+    def test_m3u8_utf8_newline_sanitization_and_unicode(self):
+        tracks = [
+            {"start": 0.0, "end": 185.6, "artist": "Björk\nLine2", "song": "Jóga\t(Live)"},
+            {"start": 185.6, "end": 360.0, "artist": "坂本龍一", "song": "Merry Christmas Mr. Lawrence"},
+        ]
+        m3u = sb.generate_m3u8(tracks, "Nocturne", "Nocturne (2026-05-01)", "2026-05-01", "WKCR", "DJ")
+        self.assertTrue(m3u.startswith("#EXTM3U\n#EXTENC:UTF-8\n"))
+        self.assertIn("#EXTINF:186,Björk Line2 - Jóga (Live)", m3u)
+        self.assertIn("#EXTINF:174,坂本龍一 - Merry Christmas Mr. Lawrence", m3u)
+        parsed = sb.parse_m3u8(m3u)
+        self.assertTrue(parsed["has_header"])
+        self.assertEqual(len(parsed["entries"]), 2)
+        self.assertEqual(parsed["entries"][1]["duration_seconds"], 174)
+
+        # UTF-8 BOM must be stripped cleanly without treating #EXTM3U as a filename
+        bom_parsed = sb.parse_m3u8("\ufeff" + m3u)
+        self.assertTrue(bom_parsed["has_header"])
+        self.assertEqual(len(bom_parsed["entries"]), 2)
+        self.assertFalse(bom_parsed["malformed_extinf"])
+
+        # Consecutive duplicate #EXTINF directives must be flagged as malformed
+        dup_extinf = "#EXTM3U\n#EXTINF:10,A - One\n#EXTINF:12,B - Two\n01 - A - One.mp3\n"
+        dup_parsed = sb.parse_m3u8(dup_extinf)
+        self.assertTrue(dup_parsed["malformed_extinf"])
+
+    def test_verify_handles_binary_corrupt_files_bad_tracks_duplicate_filenames_and_cue_file_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="spinitron_verify_edge_") as td:
+            tmp = Path(td)
+            src_mp3 = tmp / "Show - 2026-05-01.mp3"
+            make_test_mp3(src_mp3, duration_sec=8.0, freq_hz=440)
+            spins_json = tmp / "spins.json"
+            spins_json.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {"start": "2026-05-01T10:00:00-0500", "artist": "A One", "song": "First"},
+                            {"start": "2026-05-01T10:00:04-0500", "artist": "B Two", "song": "Second"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp / "album"
+            ext_m3u = tmp / "outside.m3u8"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO_DIR / "split_broadcast.py"),
+                    "--input", str(src_mp3), "--date", "2026-05-01",
+                    "--start-time", "10:00:00", "--tz-offset", "-0500",
+                    "--spins-file", str(spins_json), "--output-dir", str(out_dir),
+                    "--m3u8-out", str(ext_m3u),
+                    "--show-name", "Edge Show",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            # Out-of-dir --m3u8-out must set m3u8_file to None in metadata.json so --verify still passes cleanly
+            meta_path = out_dir / "metadata.json"
+            meta_orig = json.loads(meta_path.read_text(encoding="utf-8"))
+            self.assertIsNone(meta_orig["m3u8_file"])
+            self.assertTrue(ext_m3u.is_file())
+            ok_out_dir = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertTrue(json.loads(ok_out_dir.stdout)["ok"])
+
+            # --verify combined with split flags must exit 2 with clean JSON error
+            combo = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--input", str(src_mp3), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(combo.returncode, 2)
+            self.assertFalse(json.loads(combo.stdout)["ok"])
+
+            # Duplicate filename across two tracks + mismatched CUE FILE directive must BOTH fail
+            cue_path = out_dir / "Edge Show - 2026-05-01.cue"
+            cue_orig = cue_path.read_text(encoding="utf-8")
+            cue_path.write_text(cue_orig.replace("Show - 2026-05-01.mp3", "COMPLETELY_WRONG.mp3"), encoding="utf-8")
+            meta_dup = json.loads(json.dumps(meta_orig))
+            meta_dup["tracks"][1]["filename"] = meta_dup["tracks"][0]["filename"]
+            meta_path.write_text(json.dumps(meta_dup), encoding="utf-8")
+            res_dup = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_dup.returncode, 1)
+            j_dup = json.loads(res_dup.stdout)
+            c_dup = {c["name"]: c["status"] for c in j_dup["checks"]}
+            self.assertEqual(c_dup["track_sequence"], "FAIL")
+            self.assertEqual(c_dup["cue_parity"], "FAIL")
+
+            # Non-dict and bad-duration tracks[] must return clean JSON failure without AttributeError/ValueError
+            cue_path.write_text(cue_orig, encoding="utf-8")
+            meta_bad_tracks = json.loads(json.dumps(meta_orig))
+            meta_bad_tracks["m3u8_file"] = "Edge Show - 2026-05-01.m3u8"
+            (out_dir / "Edge Show - 2026-05-01.m3u8").write_text(ext_m3u.read_text(encoding="utf-8"), encoding="utf-8")
+            meta_bad_tracks["tracks"] = ["not-a-dict", {"track_number": 2, "filename": "02 - B Two - Second.mp3", "duration_seconds": "bad"}]
+            meta_path.write_text(json.dumps(meta_bad_tracks), encoding="utf-8")
+            res_bt = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_bt.returncode, 1)
+            self.assertFalse(json.loads(res_bt.stdout)["ok"])
+
+            # Binary-corrupted .cue must return clean JSON failure (no UnicodeDecodeError crash)
+            meta_path.write_text(json.dumps(meta_orig), encoding="utf-8")
+            cue_path.write_bytes(b"\xff\xfe\x80\x81invalid_utf8")
+            res_bcue = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_bcue.returncode, 1)
+            j_bcue = json.loads(res_bcue.stdout)
+            self.assertEqual({c["name"]: c["status"] for c in j_bcue["checks"]}["cue_parity"], "FAIL")
+
+            # Binary-corrupted metadata.json must return clean JSON failure (no UnicodeDecodeError crash)
+            meta_path.write_bytes(b"\xff\xfe\x80\x81invalid_utf8")
+            res_bmeta = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(res_bmeta.returncode, 1)
+            self.assertFalse(json.loads(res_bmeta.stdout)["ok"])
+
+    def test_verify_detects_corrupt_mp3_missing_track_playlist_drift_and_duration_mismatch(self):
+        with tempfile.TemporaryDirectory(prefix="spinitron_verify_neg_") as td:
+            tmp = Path(td)
+            src_mp3 = tmp / "Show - 2026-05-01.mp3"
+            make_test_mp3(src_mp3, duration_sec=8.0, freq_hz=440)
+            spins_json = tmp / "spins.json"
+            spins_json.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {"start": "2026-05-01T10:00:00-0500", "artist": "A One", "song": "First"},
+                            {"start": "2026-05-01T10:00:04-0500", "artist": "B Two", "song": "Second"},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = tmp / "album"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO_DIR / "split_broadcast.py"),
+                    "--input", str(src_mp3), "--date", "2026-05-01",
+                    "--start-time", "10:00:00", "--tz-offset", "-0500",
+                    "--spins-file", str(spins_json), "--output-dir", str(out_dir),
+                    "--show-name", "Verify Show",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+
+            # 1. Corrupt track 2 into garbage bytes -> audio_frames & duration_consistency must FAIL
+            track2 = out_dir / "02 - B Two - Second.mp3"
+            orig_bytes = track2.read_bytes()
+            track2.write_bytes(b"NOT_AUDIO_DATA" * 400)
+            r1 = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 1)
+            j1 = json.loads(r1.stdout)
+            self.assertFalse(j1["ok"])
+            c1 = {c["name"]: c["status"] for c in j1["checks"]}
+            self.assertEqual(c1["audio_frames"], "FAIL")
+            self.assertEqual(c1["duration_consistency"], "FAIL")
+
+            # Restore track 2, then tamper .m3u8 and .cue -> cue_parity & m3u8_parity must FAIL
+            track2.write_bytes(orig_bytes)
+            m3u_path = out_dir / "Verify Show - 2026-05-01.m3u8"
+            m3u_orig = m3u_path.read_text(encoding="utf-8")
+            m3u_path.write_text("#EXTM3U\n#EXTINF:4,A One - First\n01 - A One - First.mp3\n", encoding="utf-8")
+            cue_path = out_dir / "Verify Show - 2026-05-01.cue"
+            cue_orig = cue_path.read_text(encoding="utf-8")
+            cue_path.write_text(cue_orig.replace("00:04:00", "00:09:00"), encoding="utf-8")
+
+            r2 = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 1)
+            j2 = json.loads(r2.stdout)
+            c2 = {c["name"]: c["status"] for c in j2["checks"]}
+            self.assertEqual(c2["cue_parity"], "FAIL")
+            self.assertEqual(c2["m3u8_parity"], "FAIL")
+
+            # Restore playlists, add orphan extra MP3 -> track_sequence must FAIL
+            m3u_path.write_text(m3u_orig, encoding="utf-8")
+            cue_path.write_text(cue_orig, encoding="utf-8")
+            orphan = out_dir / "03 - Orphan - Ghost.mp3"
+            orphan.write_bytes(orig_bytes)
+            r3 = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r3.returncode, 1)
+            j3 = json.loads(r3.stdout)
+            self.assertEqual({c["name"]: c["status"] for c in j3["checks"]}["track_sequence"], "FAIL")
+            orphan.unlink()
+
+            # Invalid --duration-tolerance nan -> exit 2 with JSON error
+            r4 = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(out_dir), "--duration-tolerance", "nan", "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r4.returncode, 2)
+            self.assertFalse(json.loads(r4.stdout)["ok"])
+
+            # Nonexistent album dir -> exit 1 with valid JSON
+            r5 = subprocess.run(
+                [sys.executable, str(REPO_DIR / "split_broadcast.py"), "--verify", str(tmp / "no_such_album"), "--json"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r5.returncode, 1)
+            self.assertFalse(json.loads(r5.stdout)["ok"])
 
     def test_split_broadcast_rejects_bad_date(self):
         res = subprocess.run(
@@ -255,7 +495,7 @@ class TestRecordShowShell(unittest.TestCase):
         h = subprocess.run(["bash", str(self.SCRIPT), "--help"], capture_output=True, text=True, check=True)
         self.assertIn("--max-reconnects", h.stdout)
         v = subprocess.run(["bash", str(self.SCRIPT), "--version"], capture_output=True, text=True, check=True)
-        self.assertIn("v1.4.0", v.stdout)
+        self.assertIn("v1.5.0", v.stdout)
 
     def test_dry_run_json_and_flag_validation(self):
         with tempfile.TemporaryDirectory(prefix="record_flags_") as td:
